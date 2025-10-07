@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Pinch Draw — Рисуй пальцами</title>
+  <style>
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,"Helvetica Neue",Arial}
+    .app{position:relative;height:100vh;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center}
+    video#video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+    canvas#overlay{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+    .ui{position:absolute;left:10px;top:10px;z-index:30;display:flex;gap:8px;flex-direction:column}
+    .btn{background:rgba(255,255,255,0.9);border-radius:10px;padding:8px 12px;font-weight:600}
+    .hint{position:absolute;left:50%;transform:translateX(-50%);bottom:18px;background:rgba(0,0,0,0.45);color:#fff;padding:8px 12px;border-radius:999px;font-size:14px}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <video id="video" playsinline></video>
+    <canvas id="overlay"></canvas>
+
+    <div class="ui">
+      <button id="clear" class="btn">Очистить</button>
+      <button id="save" class="btn">Сохранить</button>
+      <label class="btn">Толщина: <input id="size" type="range" min="1" max="30" value="6" /></label>
+      <label class="btn">Цвет: <input id="color" type="color" value="#ff2058" /></label>
+    </div>
+
+    <div class="hint">Сожмите большой и указательный пальцы — рисование начнётся. Поднесите камеру к руке.</div>
+  </div>
+
+  <!-- MediaPipe Hands CDN (browser bundle) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+  <script>
+    // Основная идея:
+    // 1) Захватываем видео с фронтальной/задней камеры
+    // 2) Подключаем MediaPipe Hands
+    // 3) Детектим точку кончика указательного пальца (landmark 8) и большого (landmark 4)
+    // 4) Если расстояние между ними меньше порога -> state: drawing
+    // 5) Рисуем линию по экрану, следя за координатами указательного пальца
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('overlay');
+    const ctx = canvas.getContext('2d');
+    const clearBtn = document.getElementById('clear');
+    const saveBtn = document.getElementById('save');
+    const sizeInput = document.getElementById('size');
+    const colorInput = document.getElementById('color');
+
+    let width=0, height=0;
+    function resize() {
+      width = canvas.width = video.videoWidth || window.innerWidth;
+      height = canvas.height = video.videoHeight || window.innerHeight;
+    }
+
+    // Для сглаживания линий
+    let lastX = null, lastY = null;
+    let drawing = false;
+    let pinchThreshold = 0.06; // относительная величина (доля от ширины видео)
+
+    function distance(a,b){
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      return Math.sqrt(dx*dx+dy*dy);
+    }
+
+    // MediaPipe Hands
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.6
+    });
+
+    hands.onResults(onResults);
+
+    // Подключаем камеру
+    const camera = new Camera(video, {
+      onFrame: async () => {
+        await hands.send({image: video});
+      },
+      width: 1280,
+      height: 720
+    });
+
+    async function startCamera(){
+      try{
+        await camera.start();
+      }catch(e){
+        alert('Не удалось включить камеру. Убедитесь, что сайт открыт по HTTPS и браузер разрешил доступ к камере.');
+        console.error(e);
+      }
+    }
+
+    function onResults(results){
+      // Обновляем размер холста при первом кадре
+      if(!width || !height){
+        resize();
+      }
+
+      // Фон: прозрачный — мы хотим лишь рисовать сверху
+      // Не очищаем полностью, чтобы оставлять следы рисунка.
+
+      // Отрисуем маленький отладочный скелет (опционально)
+      ctx.save();
+      ctx.clearRect(0,0,width,height); // очищаем отображение рук; спустя секунду тут будет уже только рисование
+
+      // Отрисуем видео-маленький предпросмотр руки (по желанию закомментировать)
+      // DrawingUtils рисует на своем canvas; мы используем координаты для рисования линий
+
+      if(results.multiHandLandmarks && results.multiHandLandmarks.length > 0){
+        const landmarks = results.multiHandLandmarks[0];
+        // landmarks — массив точек с координатами в нормализованной системе (x,y,z), x — зеркальное налево-право
+        const thumbTip = landmarks[4];
+        const indexTip = landmarks[8];
+
+        // Используем относительную дистанцию — нормализованную (данные в пространстве 0..1)
+        const d = distance(thumbTip,indexTip);
+
+        // Если расстояние меньше порога — считаем это за «сжатие 2 пальцев»
+        const isPinched = d < pinchThreshold;
+
+        // Переводим нормализованные координаты в координаты canvas (и зеркалим по X, потому что видео зеркалится)
+        const x = (1 - indexTip.x) * width; // зеркалим
+        const y = indexTip.y * height;
+
+        if(isPinched){
+          // Начинаем/продолжаем рисовать
+          if(!drawing){
+            // начинаем новый штрих
+            drawing = true;
+            lastX = x; lastY = y;
+          } else {
+            // рисуем промежуточную линию
+            ctx.beginPath();
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.lineWidth = parseInt(sizeInput.value,10) || 6;
+            ctx.strokeStyle = colorInput.value || '#ff2058';
+            // Немного сглаживания
+            const midX = (lastX + x) / 2;
+            const midY = (lastY + y) / 2;
+            ctx.moveTo(lastX, lastY);
+            ctx.quadraticCurveTo(lastX, lastY, midX, midY);
+            ctx.stroke();
+            lastX = x; lastY = y;
+          }
+        } else {
+          // Отпущен — завершаем штрих
+          drawing = false;
+          lastX = null; lastY = null;
+        }
+
+        // (Опция) — для отладки можно показать точки
+        // drawLandmarks(landmarks);
+      } else {
+        // Рук не видно — остановим рисование
+        drawing = false;
+        lastX = null; lastY = null;
+      }
+
+      ctx.restore();
+    }
+
+    // Утилиты управления
+    clearBtn.addEventListener('click', ()=>{
+      ctx.clearRect(0,0,width,height);
+    });
+
+    saveBtn.addEventListener('click', ()=>{
+      const link = document.createElement('a');
+      link.download = 'pinch-draw.png';
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+    });
+
+    // Поддержка изменения размеров экрана
+    window.addEventListener('resize', ()=>{
+      // Запоминаем текущее изображение.
+      const img = ctx.getImageData(0,0,canvas.width,canvas.height);
+      resize();
+      // Возвращаем изображение (растянутое) — это упрощение. Для аккуратного сохранения масштаба потребуется отдельно масштабировать пиксели.
+      ctx.putImageData(img,0,0);
+    });
+
+    // Запускаем камеру
+    startCamera();
+
+    // Советы по улучшению (в коде):
+    // - Можно регулировать pinchThreshold в зависимости от расстояния руки до камеры (используя z-координату)
+    // - Можно сглаживать путь с помощью фильтров (Kalman, экспоненциальное сглаживание)
+    // - Добавить multi-touch UI и переключение между фронтальной/задней камерой
+    // - Для продакшена: добавить обработку ошибок и fallback, оптимизировать modelComplexity
+  </script>
+</body>
+</html>
